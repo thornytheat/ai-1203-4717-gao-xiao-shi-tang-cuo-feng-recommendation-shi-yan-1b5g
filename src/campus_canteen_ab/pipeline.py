@@ -20,6 +20,7 @@ from campus_canteen_ab.canteen_exp_catalog import (
     CatalogSnapshot,
     ExperimentStatus,
 )
+from campus_canteen_ab.late_attribution_arbiter import LateAttributionArbiter
 from campus_canteen_ab.queue_sla_monitor import (
     DebiasedRankItem,
     GuardrailThresholds,
@@ -33,6 +34,7 @@ from campus_canteen_ab.salt_bucket_router import (
     DiningRequest,
     RoutedBatchResult,
     SaltBucketRouter,
+    WatermarkStore,
 )
 from campus_canteen_ab.slot_conflict_matrix import (
     MatrixAuditReport,
@@ -68,14 +70,21 @@ class CanteenExperimentPipeline:
             policy=KillSwitchPolicy.from_dict(self.config.kill_switch_settings),
         )
         self.ledger = AbExposureLedger(self.config.db_path)
+        self.watermark_store = WatermarkStore(self.config.db_path)
+        self.arbiter = LateAttributionArbiter(self.config.db_path)
         self._router: SaltBucketRouter | None = None
+
+    def _build_router(self, snapshot: CatalogSnapshot) -> SaltBucketRouter:
+        return SaltBucketRouter(
+            snapshot=snapshot,
+            allowed_lateness_sec=self.config.allowed_lateness_sec,
+            watermark_store=self.watermark_store,
+            arbiter=self.arbiter,
+        )
 
     def bootstrap(self) -> dict[str, Any]:
         snapshot = self.catalog.bootstrap_from_config(self.config.experiments_config_path)
-        self._router = SaltBucketRouter(
-            snapshot=snapshot,
-            allowed_lateness_sec=self.config.allowed_lateness_sec,
-        )
+        self._router = self._build_router(snapshot)
         conflict_report = self.conflict_matrix.audit_conflicts(snapshot)
         return {
             "catalog_digest": snapshot.catalog_digest,
@@ -87,13 +96,17 @@ class CanteenExperimentPipeline:
     def _ensure_router(self) -> tuple[CatalogSnapshot, SaltBucketRouter]:
         snapshot = self.catalog.export_snapshot()
         if self._router is None:
-            self._router = SaltBucketRouter(
-                snapshot=snapshot,
-                allowed_lateness_sec=self.config.allowed_lateness_sec,
-            )
+            self._router = self._build_router(snapshot)
         else:
             self._router.refresh_snapshot(snapshot)
         return snapshot, self._router
+
+    def get_watermark_states(self) -> dict[str, dict[str, Any]]:
+        _, router = self._ensure_router()
+        return {
+            canteen_id: status.to_dict()
+            for canteen_id, status in router.list_watermark_statuses().items()
+        }
 
     def audit_conflicts(self, rule_config: dict[str, Any] | None = None) -> MatrixAuditReport:
         snapshot = self.catalog.export_snapshot()

@@ -2,12 +2,20 @@ from __future__ import annotations
 
 import hashlib
 from collections import defaultdict
+from datetime import datetime, timezone
 from typing import Any
 
 from campus_canteen_ab.canteen_exp_catalog.contracts import (
     CanteenExperiment,
     CatalogSnapshot,
     ExperimentStatus,
+)
+from campus_canteen_ab.late_attribution_arbiter import (
+    LATE_CURRENT_BASELINE,
+    LATE_ORIGINAL_VERSION,
+    LATE_SAME_VERSION,
+    LateAttributionArbiter,
+    ON_TIME_DIRECT,
 )
 
 from .contracts import (
@@ -18,6 +26,7 @@ from .contracts import (
     RoutedBatchResult,
     WatermarkStatus,
 )
+from .watermark_store import WatermarkStore
 
 
 def compute_salted_bucket(student_id: str, layer_salt: str, total_buckets: int) -> int:
@@ -40,15 +49,31 @@ class SaltBucketRouter:
         self,
         snapshot: CatalogSnapshot,
         allowed_lateness_sec: int = 600,
+        watermark_store: WatermarkStore | None = None,
+        arbiter: LateAttributionArbiter | None = None,
     ) -> None:
         if allowed_lateness_sec < 0:
             raise InvalidRequestError("allowed_lateness_sec cannot be negative")
         self.snapshot = snapshot
         self.allowed_lateness_sec = int(allowed_lateness_sec)
+        self.watermark_store = watermark_store
+        self.arbiter = arbiter
         self._watermarks: dict[str, int] = {}
         self._on_time_counts: dict[str, int] = defaultdict(int)
         self._late_accepted_counts: dict[str, int] = defaultdict(int)
         self._late_dropped_counts: dict[str, int] = defaultdict(int)
+        self._hydrate_persisted_watermarks()
+
+    def _hydrate_persisted_watermarks(self) -> None:
+        """Restore durable per-canteen watermarks so restart cannot move them back."""
+        if self.watermark_store is None:
+            return
+        for canteen_id, status in self.watermark_store.hydrate().items():
+            persisted_ts = max(status.watermark_ts, self._watermarks.get(canteen_id, 0))
+            self._watermarks[canteen_id] = persisted_ts
+            self._on_time_counts[canteen_id] = status.on_time_count
+            self._late_accepted_counts[canteen_id] = status.late_accepted_count
+            self._late_dropped_counts[canteen_id] = status.late_dropped_count
 
     def refresh_snapshot(self, snapshot: CatalogSnapshot) -> None:
         self.snapshot = snapshot
@@ -62,6 +87,12 @@ class SaltBucketRouter:
             late_accepted_count=self._late_accepted_counts.get(canteen_id, 0),
             late_dropped_count=self._late_dropped_counts.get(canteen_id, 0),
         )
+
+    def list_watermark_statuses(self) -> dict[str, WatermarkStatus]:
+        return {
+            canteen_id: self.get_watermark_status(canteen_id)
+            for canteen_id in sorted(self._watermarks)
+        }
 
     def _validate_request(self, request: DiningRequest) -> None:
         if not request.request_id.strip():
@@ -78,17 +109,34 @@ class SaltBucketRouter:
     def _evaluate_watermark(self, canteen_id: str, event_ts: int) -> tuple[bool, int, int, str]:
         current_wm = self._watermarks.get(canteen_id)
         if current_wm is None or event_ts >= current_wm:
-            self._watermarks[canteen_id] = event_ts
+            advanced_ts = event_ts
+            self._watermarks[canteen_id] = advanced_ts
             self._on_time_counts[canteen_id] += 1
-            return False, 0, event_ts, "ON_TIME"
+            routing_status = "ON_TIME"
+            lateness = 0
+        else:
+            advanced_ts = current_wm
+            lateness = current_wm - event_ts
+            if lateness <= self.allowed_lateness_sec:
+                self._late_accepted_counts[canteen_id] += 1
+                routing_status = "LATE_ACCEPTED"
+            else:
+                self._late_dropped_counts[canteen_id] += 1
+                routing_status = "LATE_DROPPED"
 
-        lateness = current_wm - event_ts
-        if lateness <= self.allowed_lateness_sec:
-            self._late_accepted_counts[canteen_id] += 1
-            return True, lateness, current_wm, "LATE_ACCEPTED"
+        if self.watermark_store is not None:
+            observed_at = (
+                datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+            )
+            self.watermark_store.advance(
+                canteen_id=canteen_id,
+                watermark_ts=advanced_ts,
+                routing_status=routing_status,
+                observed_at=observed_at,
+            )
 
-        self._late_dropped_counts[canteen_id] += 1
-        return True, lateness, current_wm, "LATE_DROPPED"
+        is_late = routing_status in {"LATE_ACCEPTED", "LATE_DROPPED"}
+        return is_late, lateness, advanced_ts, routing_status
 
     def _select_layer_experiments(
         self,
@@ -133,23 +181,71 @@ class SaltBucketRouter:
         layer = self.snapshot.layers[experiment.layer_id]
         bucket_id = compute_salted_bucket(request.student_id, layer.salt, layer.total_buckets)
 
+        # Kill-switch remains a live guardrail: new scans on a killed
+        # experiment always take the current baseline control arm, including
+        # any late scans arriving after the kill became effective.
         if experiment.status == ExperimentStatus.KILLED_FALLBACK_CONTROL:
-            return BucketAssignment(
-                request_id=request.request_id,
-                student_id=request.student_id,
-                canteen_id=request.canteen_id,
-                meal_period=request.meal_period,
-                layer_id=experiment.layer_id,
-                experiment_id=experiment.experiment_id,
-                experiment_version=experiment.version,
+            return self._build_assignment(
+                request=request,
+                experiment=experiment,
                 bucket_id=bucket_id,
-                assigned_arm=experiment.control_arm,
-                is_fallback=True,
                 is_late=is_late,
                 lateness_sec=lateness_sec,
                 watermark_ts=watermark_ts,
                 routing_status=routing_status,
+                assigned_arm=experiment.control_arm,
+                is_fallback=True,
                 reason_code="KILL_SWITCH_CONTROL_FALLBACK",
+                attribution_decision=(
+                    LATE_CURRENT_BASELINE if is_late else ON_TIME_DIRECT
+                ),
+                scan_time_version=(
+                    self._scan_time_version(
+                        experiment, request.event_ts, watermark_ts
+                    )
+                    if is_late and self.arbiter is not None
+                    else None
+                ),
+                scan_time_status=(
+                    self._scan_time_status(
+                        experiment.experiment_id, request.event_ts, watermark_ts
+                    )
+                    if is_late and self.arbiter is not None
+                    else None
+                ),
+                evidence=self._kill_fallback_evidence(
+                    experiment, request, watermark_ts, lateness_sec, bucket_id
+                ),
+            )
+
+        if is_late and self.arbiter is not None:
+            decision = self.arbiter.adjudicate(
+                request_id=request.request_id,
+                experiment=experiment,
+                bucket_id=bucket_id,
+                scan_event_ts=request.event_ts,
+                is_late=True,
+                lateness_sec=lateness_sec,
+                watermark_ts=watermark_ts,
+                arrival_clock_ts=watermark_ts,
+            )
+            reason_code = self._reason_code_for_decision(decision.decision)
+            return self._build_assignment(
+                request=request,
+                experiment=experiment,
+                bucket_id=bucket_id,
+                is_late=is_late,
+                lateness_sec=lateness_sec,
+                watermark_ts=watermark_ts,
+                routing_status=routing_status,
+                assigned_arm=decision.assigned_arm,
+                is_fallback=decision.is_fallback,
+                reason_code=reason_code,
+                attribution_decision=decision.decision,
+                attributed_version=decision.attributed_experiment_version,
+                scan_time_version=decision.scan_time_effective_version,
+                scan_time_status=decision.scan_time_status,
+                evidence=decision.evidence,
             )
 
         matched_arm = experiment.control_arm
@@ -162,6 +258,93 @@ class SaltBucketRouter:
                 reason_code = "LATE_WINDOW_BUCKET_MATCH" if is_late else "BUCKET_MATCH"
                 break
 
+        return self._build_assignment(
+            request=request,
+            experiment=experiment,
+            bucket_id=bucket_id,
+            is_late=is_late,
+            lateness_sec=lateness_sec,
+            watermark_ts=watermark_ts,
+            routing_status=routing_status,
+            assigned_arm=matched_arm,
+            is_fallback=is_fallback,
+            reason_code=reason_code,
+            attribution_decision=LATE_SAME_VERSION if is_late else ON_TIME_DIRECT,
+            evidence={},
+        )
+
+    @staticmethod
+    def _reason_code_for_decision(decision: str) -> str:
+        if decision == LATE_ORIGINAL_VERSION:
+            return "LATE_ATTRIBUTED_ORIGINAL_VERSION"
+        if decision == LATE_CURRENT_BASELINE:
+            return "LATE_ATTRIBUTED_CURRENT_BASELINE"
+        if decision == LATE_SAME_VERSION:
+            return "LATE_WINDOW_BUCKET_MATCH"
+        return "BUCKET_MATCH"
+
+    def _scan_time_version(
+        self,
+        experiment: CanteenExperiment,
+        scan_event_ts: int,
+        reference_now: int,
+    ) -> int | None:
+        if self.arbiter is None:
+            return None
+        era = self.arbiter._era_at_scan_time(
+            experiment.experiment_id, scan_event_ts, reference_now=reference_now
+        )
+        return era.version if era is not None else None
+
+    def _scan_time_status(
+        self,
+        experiment_id: str,
+        scan_event_ts: int,
+        reference_now: int,
+    ) -> str | None:
+        if self.arbiter is None:
+            return None
+        era = self.arbiter._era_at_scan_time(
+            experiment_id, scan_event_ts, reference_now=reference_now
+        )
+        return era.status if era is not None else None
+
+    @staticmethod
+    def _kill_fallback_evidence(
+        experiment: CanteenExperiment,
+        request: DiningRequest,
+        watermark_ts: int,
+        lateness_sec: int,
+        bucket_id: int,
+    ) -> dict[str, Any]:
+        return {
+            "request_id": request.request_id,
+            "scan_event_ts": request.event_ts,
+            "arrival_watermark_ts": watermark_ts,
+            "lateness_sec": lateness_sec,
+            "current_version": experiment.version,
+            "bucket_id": bucket_id,
+            "attribution_basis": "kill_switch_live_guardrail_control_arm",
+        }
+
+    def _build_assignment(
+        self,
+        request: DiningRequest,
+        experiment: CanteenExperiment,
+        bucket_id: int,
+        is_late: bool,
+        lateness_sec: int,
+        watermark_ts: int,
+        routing_status: str,
+        assigned_arm: str,
+        is_fallback: bool,
+        reason_code: str,
+        attribution_decision: str,
+        attributed_version: int | None = None,
+        scan_time_version: int | None = None,
+        scan_time_status: str | None = None,
+        evidence: dict[str, Any] | None = None,
+    ) -> BucketAssignment:
         return BucketAssignment(
             request_id=request.request_id,
             student_id=request.student_id,
@@ -169,15 +352,21 @@ class SaltBucketRouter:
             meal_period=request.meal_period,
             layer_id=experiment.layer_id,
             experiment_id=experiment.experiment_id,
-            experiment_version=experiment.version,
+            experiment_version=(
+                attributed_version if attributed_version is not None else experiment.version
+            ),
             bucket_id=bucket_id,
-            assigned_arm=matched_arm,
+            assigned_arm=assigned_arm,
             is_fallback=is_fallback,
             is_late=is_late,
             lateness_sec=lateness_sec,
             watermark_ts=watermark_ts,
             routing_status=routing_status,
             reason_code=reason_code,
+            attribution_decision=attribution_decision,
+            scan_time_experiment_version=scan_time_version,
+            scan_time_status=scan_time_status,
+            attribution_evidence=dict(evidence or {}),
         )
 
     def route_request(

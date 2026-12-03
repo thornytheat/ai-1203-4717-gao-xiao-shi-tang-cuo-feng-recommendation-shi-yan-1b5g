@@ -69,9 +69,31 @@ $$S_{\text{final}} = S_{\text{calibrated}} + 0.35 \cdot \ln\bigl(1 + \text{click
 3. `experiment_revisions`：每次配额变更、熔断回切、人工恢复的版本修订轨迹。
 4. `layer_dependencies`：层间依赖有向边，供三色 DFS 环检测使用。
 5. `kill_switch_events` / `kill_switch_warning_streak`：熔断动作日志、连续告警计数与陈旧写入拦截记录。
-6. `ab_exposure_ledger`：以 `exposure_id = sha256(request_id::layer_id::experiment_id::vN)[:24]` 为主键的幂等曝光账本，绑定 `experiment_version`、`conflict_matrix_hash`、`kill_switch_state` 与迟到标记。
+6. `ab_exposure_ledger`：以 `exposure_id = sha256(request_id::layer_id::experiment_id::vN)[:24]` 为主键的幂等曝光账本，绑定 `experiment_version`、`conflict_matrix_hash`、`kill_switch_state` 与迟到标记，并记录 `attribution_decision`、`scan_time_experiment_version`、`scan_time_status` 与 `attribution_evidence_json` 归因依据；配套 `ab_exposure_layer_dedup` 表以 `sha256(request_id::layer_id)[:24]` 保证同层跨版重试只记一次。
+7. `routing_watermarks`：按 `canteen_id` 持久化的单调水位线与准时/迟到计数，重启后 `hydrate` 恢复，保证迟到判定界限不回退。
 
 ## 4. 水位线与缓存失效规则（TRAP-13 / TRAP-54）
 
 - 路由水位线按 `canteen_id` 独立维护：`event_ts >= watermark_ts` 推进水位线并记 `ON_TIME`；`0 < watermark_ts - event_ts <= allowed_lateness_sec` 正常分流并显式标注 `is_late=True`、`LATE_ACCEPTED`；超窗事件计入 `LATE_DROPPED` 审计队列。
 - 互斥矩阵缓存键：`sha256({code_version, catalog_digest, rule_digest, upstream_digest})`；上游实验档口、权重、状态、独占规则或依赖边发生任一变更，均触发缓存失效并重新计算 `matrix_hash`。
+
+## 5. 迟到扫码归因裁定、水位线持久化与层维度幂等（TRAP-61 / TRAP-62 / TRAP-63）
+
+### 5.1 迟到宽容窗内的版本归属裁定（TRAP-61）
+
+弱网补报的扫码事件在到达时可能已经跨越一次实验升版或熔断回切。窗内迟到记录（`LATE_ACCEPTED`）由 `LateAttributionArbiter` 依据 `experiment_revisions` 的修订生效时刻（`created_at` 转 epoch 秒）裁定，到达时钟取路由水位线，结论与依据一并落账：
+
+- `ON_TIME_DIRECT`：准时事件，按当前版本直接分流。
+- `LATE_SAME_VERSION`：扫描时刻生效版本与当前版本一致，沿用当前桶切片。
+- `LATE_ORIGINAL_VERSION`：扫描时刻生效版本已被升版取代，但修订历史可完整重建该版本的桶切片且该版本当时为 `ACTIVE`，按确定性盐值桶在旧切片上命中的实验臂记账，`experiment_version` 落旧版本，并强制写入可核验 `attribution_evidence`（修订生效时刻、版本、状态、命中臂）。
+- `LATE_CURRENT_BASELINE`：扫描时刻早于任何可追溯修订（`no_experiment_revision_before_scan_ts`）、旧版本切片无法重建（`superseded_version_not_reconstructable`）或扫描时刻实验并非 `ACTIVE`（`scan_time_experiment_status_not_active`），统一记当前版本基线 `control_arm`，`is_fallback=True` 并显式记录原因，归属不明的记录不进入实验成绩。
+
+熔断是实时护栏而非可被补报绕过的历史状态：当前实验处于 `KILLED_FALLBACK_CONTROL` 时，任何新扫码（含熔断后到达的迟到扫码）一律走当前基线臂，裁定结论为 `LATE_CURRENT_BASELINE`，熔断零串流不变量保持成立。
+
+### 5.2 同层跨版重试幂等（TRAP-62）
+
+账本在版本化主键 `exposure_id = sha256(request_id::layer_id::experiment_id::vN)[:24]` 之外，另维护层维度去重键 `layer_dedup_key = sha256(request_id::layer_id)[:24]`（表 `ab_exposure_layer_dedup`）。同一次扫码跨版本重试时，版本化 `exposure_id` 会变化，但层去重键不变，`INSERT OR IGNORE` 保证同一实验层只记一次曝光，返回计数 `skipped_layer_duplicates`。旧库启动时自动迁移新列并按 `recorded_at` 顺序回填去重表。
+
+### 5.3 水位线持久化与重启单调（TRAP-63）
+
+按食堂的水位线与准时/迟到计数持久化在 `routing_watermarks` 表（SQLite WAL）。每次事件分类后以 `watermark_ts = MAX(已有值, 新值)` 落盘，路由组件重建（服务重启）时先 `hydrate` 恢复，水位线只能单调推进、绝不回退；重启后迟到判定界限与重启前一致，重启前已被宽容接纳的迟到扫码不会在重启后重新判定为准时。

@@ -64,6 +64,10 @@ class BucketAssignment:
     watermark_ts: int
     routing_status: str
     reason_code: str
+    attribution_decision: str = "ON_TIME_DIRECT"
+    scan_time_experiment_version: int | None = None
+    scan_time_status: str | None = None
+    attribution_evidence: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -82,6 +86,10 @@ class BucketAssignment:
             "watermark_ts": self.watermark_ts,
             "routing_status": self.routing_status,
             "reason_code": self.reason_code,
+            "attribution_decision": self.attribution_decision,
+            "scan_time_experiment_version": self.scan_time_experiment_version,
+            "scan_time_status": self.scan_time_status,
+            "attribution_evidence": self.attribution_evidence,
         }
 
 

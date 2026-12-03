@@ -14,6 +14,7 @@ from campus_canteen_ab.cli import main as cli_main
 from campus_canteen_ab.http_server import create_http_server
 from campus_canteen_ab.pipeline import CanteenExperimentPipeline
 from campus_canteen_ab.runtime_config import load_runtime_config
+from campus_canteen_ab.salt_bucket_router import DiningRequest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SAMPLE_DIR = PROJECT_ROOT / "sample_data"
@@ -156,10 +157,62 @@ class TestEndToEndWorkflow(unittest.TestCase):
                 self.assertEqual(resp.status, 200)
                 export_receipt = json.loads(resp.read().decode("utf-8"))
                 self.assertGreaterEqual(export_receipt["record_count"], 2)
+
+            with urllib.request.urlopen(f"{base_url}/api/watermarks", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                watermarks = json.loads(resp.read().decode("utf-8"))
+            self.assertIn("north_hall_1", watermarks["watermarks"])
+            self.assertGreaterEqual(
+                watermarks["watermarks"]["north_hall_1"]["watermark_ts"], 1764736000
+            )
         finally:
             server.shutdown()
             server.server_close()
             thread.join(timeout=3)
+
+    def test_e2e_watermark_survives_pipeline_recreation_without_regressing(self) -> None:
+        pipeline = CanteenExperimentPipeline(self.runtime_cfg)
+        pipeline.bootstrap()
+        lead = DiningRequest.from_dict(
+            {
+                "request_id": "wm-lead",
+                "student_id": "stu-wm-1",
+                "canteen_id": "north_hall_1",
+                "meal_period": "lunch",
+                "event_ts": 1764737000,
+                "stall_candidates": ["N1-01"],
+            }
+        )
+        pipeline.route_dining_batch([lead], record_to_ledger=False)
+        before = pipeline.get_watermark_states()["north_hall_1"]
+        self.assertEqual(before["watermark_ts"], 1764737000)
+
+        # Recreate every in-memory component against the same SQLite database.
+        restarted = CanteenExperimentPipeline(self.runtime_cfg)
+        restarted.bootstrap()
+        after = restarted.get_watermark_states()["north_hall_1"]
+        self.assertEqual(after["watermark_ts"], 1764737000)
+        self.assertEqual(after["on_time_count"], before["on_time_count"])
+
+        late = DiningRequest.from_dict(
+            {
+                "request_id": "wm-late",
+                "student_id": "stu-wm-2",
+                "canteen_id": "north_hall_1",
+                "meal_period": "lunch",
+                "event_ts": 1764736500,
+                "stall_candidates": ["N1-01"],
+            }
+        )
+        routed = restarted.route_dining_batch([late], record_to_ledger=False)
+        assignment = routed["routed"]["assignments"][0]
+        self.assertTrue(assignment["is_late"])
+        self.assertEqual(assignment["lateness_sec"], 500)
+        # The high-water mark stays at the lead timestamp; it never regresses.
+        self.assertEqual(
+            restarted.get_watermark_states()["north_hall_1"]["watermark_ts"],
+            1764737000,
+        )
 
 
 if __name__ == "__main__":

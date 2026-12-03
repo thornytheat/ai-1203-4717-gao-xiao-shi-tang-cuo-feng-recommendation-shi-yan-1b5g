@@ -25,6 +25,7 @@ ROUTE_DIRECTORY: list[dict[str, str]] = [
     {"method": "GET", "path": "/api/experiments", "summary": "List canteen experiments and bucket slices"},
     {"method": "POST", "path": "/api/experiments/weights", "summary": "Optimistic-lock update of arm weights"},
     {"method": "POST", "path": "/api/route", "summary": "Route campus dining requests via orthogonal salted buckets"},
+    {"method": "GET", "path": "/api/watermarks", "summary": "List persisted per-canteen monotonic watermarks and late counters"},
     {"method": "POST", "path": "/api/conflicts/audit", "summary": "Audit stall mutex conflict matrix and dependency DAG"},
     {"method": "POST", "path": "/api/srm/audit", "summary": "Run SRM chi-square audit and stable logit calibration"},
     {"method": "POST", "path": "/api/sla/evaluate", "summary": "Evaluate queue wait and cancel-rate SLA guardrails"},
@@ -108,6 +109,14 @@ class CanteenAbRequestHandler(BaseHTTPRequestHandler):
                         "count": len(experiments),
                         "experiments": [item.to_dict() for item in experiments],
                     },
+                )
+                return
+
+            if path == "/api/watermarks":
+                states = self.server.pipeline.get_watermark_states()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"count": len(states), "watermarks": states},
                 )
                 return
 

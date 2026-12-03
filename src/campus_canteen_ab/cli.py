@@ -29,6 +29,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser("audit-conflicts", help="Audit stall mutex conflict matrix")
 
+    subparsers.add_parser(
+        "watermarks", help="Show persisted per-canteen watermarks and late counters"
+    )
+
     route_cmd = subparsers.add_parser("route", help="Route a single campus dining request")
     route_cmd.add_argument("--request-id", required=True)
     route_cmd.add_argument("--student-id", required=True)
@@ -87,6 +91,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "audit-conflicts":
         pipeline.bootstrap()
         _emit_json(pipeline.audit_conflicts().to_dict())
+        return 0
+
+    if args.command == "watermarks":
+        pipeline.bootstrap()
+        _emit_json(pipeline.get_watermark_states())
         return 0
 
     if args.command == "route":

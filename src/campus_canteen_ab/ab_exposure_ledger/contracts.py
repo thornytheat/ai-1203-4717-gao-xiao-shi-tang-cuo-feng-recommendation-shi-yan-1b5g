@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -28,6 +28,10 @@ class ExposureLedgerEntry:
     conflict_matrix_hash: str
     kill_switch_state: str
     recorded_at: str
+    attribution_decision: str = "ON_TIME_DIRECT"
+    scan_time_experiment_version: int | None = None
+    scan_time_status: str | None = None
+    attribution_evidence: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -49,6 +53,10 @@ class ExposureLedgerEntry:
             "conflict_matrix_hash": self.conflict_matrix_hash,
             "kill_switch_state": self.kill_switch_state,
             "recorded_at": self.recorded_at,
+            "attribution_decision": self.attribution_decision,
+            "scan_time_experiment_version": self.scan_time_experiment_version,
+            "scan_time_status": self.scan_time_status,
+            "attribution_evidence": dict(self.attribution_evidence),
         }
 
 
@@ -66,6 +74,12 @@ class LedgerConsistencyReport:
     distinct_matrix_hashes: tuple[str, ...]
     is_consistent: bool
     violation_messages: tuple[str, ...]
+    late_original_version_entries: int = 0
+    late_current_baseline_entries: int = 0
+    late_same_version_entries: int = 0
+    layer_duplicate_violations: int = 0
+    unattributed_late_violations: int = 0
+    original_version_evidence_violations: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -81,6 +95,12 @@ class LedgerConsistencyReport:
             "distinct_matrix_hashes": list(self.distinct_matrix_hashes),
             "is_consistent": self.is_consistent,
             "violation_messages": list(self.violation_messages),
+            "late_original_version_entries": self.late_original_version_entries,
+            "late_current_baseline_entries": self.late_current_baseline_entries,
+            "late_same_version_entries": self.late_same_version_entries,
+            "layer_duplicate_violations": self.layer_duplicate_violations,
+            "unattributed_late_violations": self.unattributed_late_violations,
+            "original_version_evidence_violations": self.original_version_evidence_violations,
         }
 
 

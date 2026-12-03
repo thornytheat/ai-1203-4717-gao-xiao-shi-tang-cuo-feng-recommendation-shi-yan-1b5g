@@ -7,6 +7,7 @@ from .contracts import (
     WatermarkStatus,
 )
 from .service import SaltBucketRouter, compute_salted_bucket
+from .watermark_store import WatermarkStore
 
 __all__ = [
     "BucketAssignment",
@@ -16,5 +17,6 @@ __all__ = [
     "RoutedBatchResult",
     "SaltBucketRouter",
     "WatermarkStatus",
+    "WatermarkStore",
     "compute_salted_bucket",
 ]
